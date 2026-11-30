@@ -32,7 +32,7 @@
   {running}
   error={isError}
   errorBadge={!call.pending}
-  class="mb-1.5"
+  class="mb-2"
 >
   <div class="space-y-2">
     {#if call.args}

@@ -91,6 +91,8 @@ jobs:
 
       # Same shared debug keystore as before, so CI APKs stay update-installable
       # over each other. `base64 -w0 ~/.android/debug.keystore` -> DEBUG_KEYSTORE.
+      # ANDROID_USER_HOME: the runner sets XDG_CONFIG_HOME, which otherwise makes
+      # AGP look in $XDG_CONFIG_HOME/.android and sign with a fresh key every run.
       - name: Restore persistent debug keystore
         env:
           DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE }}
@@ -98,6 +100,7 @@ jobs:
           if [ -n "$DEBUG_KEYSTORE_B64" ]; then
             mkdir -p "$HOME/.android"
             echo "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
             echo "persistent debug keystore restored"
           else
             echo "::warning::DEBUG_KEYSTORE secret not set — using an ephemeral auto-generated keystore"

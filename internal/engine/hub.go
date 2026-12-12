@@ -46,6 +46,12 @@ type WireEvent struct {
 	// Attachment is set on attachment_created: a tool-generated file was
 	// linked to the generating assistant message (download chip in the UI).
 	Attachment *store.AttachmentMeta `json:"attachment,omitempty"`
+	// Queue is set on queue_updated: the chat's full queue after the change.
+	Queue []QueueItem `json:"queue,omitempty"`
+	// Continues is set on the done event of a generation that hands off to a
+	// queued batch: another generation_started follows immediately, so the
+	// client keeps its generating state.
+	Continues bool `json:"continues,omitempty"`
 	// ChatIDs is set on the global stream's generating_snapshot event.
 	ChatIDs []string `json:"chat_ids,omitempty"`
 }
@@ -58,7 +64,8 @@ type chatHub struct {
 	id      string
 	epoch   string // hub incarnation id, stamped on every event (see WireEvent)
 	gen     *activeGen
-	claimed bool // generation slot reserved (between ClaimGeneration and StartClaimedGeneration)
+	claimed bool        // generation slot reserved (between ClaimGeneration and StartClaimedGeneration)
+	queue   []QueueItem // messages queued for the running generation (never persisted)
 	subs    map[int]chan WireEvent
 	nextSub int
 	seq     int64 // chat-scoped monotonic event sequence; persists across generations
@@ -126,11 +133,11 @@ type activeGen struct {
 
 // publishGen appends a generation event to the replay buffer with the next
 // chat-scoped seq and delivers it. Events are bound to the generation that
-// produces them: once ag is done, another request may claim the slot and
-// install a new generation while ag is still finalizing, and publishing ag's
-// terminal events then would stamp them with the NEW generation's message id
-// (and pollute its replay buffer) — so a superseded generation's events are
-// suppressed entirely, exactly like CancelAndClaim's. Caller holds chatHub.mu.
+// produces them: CancelAndClaim drops the hub reference while the canceled
+// turn loop may still be streaming its last events, and those would be stamped
+// with the next generation's message id and pollute its replay buffer, so a
+// superseded generation's events are suppressed entirely. Caller holds
+// chatHub.mu.
 func (h *chatHub) publishGen(ag *activeGen, ev WireEvent) {
 	if h.gen != ag {
 		return

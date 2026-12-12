@@ -555,6 +555,7 @@ func (s *Server) handleGetChat(w http.ResponseWriter, r *http.Request) {
 		"chat":     chat,
 		"messages": msgs,
 		"active":   s.engine.HasActiveGeneration(id),
+		"queue":    s.engine.Queue(id),
 		"usage": map[string]any{
 			"prompt_tokens":     promptTotal,
 			"completion_tokens": completionTotal,
@@ -743,6 +744,72 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		"user_message":         full,
 		"assistant_message_id": am.ID,
 	})
+}
+
+// handleEnqueue queues a message for a running generation: steer items go out
+// at the next turn boundary, follow_up items once the response has ended. The
+// queue lives in memory, so it answers 409 when nothing is running and the
+// client can fall back to a normal send.
+func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.chatExists(w, r.Context(), id) {
+		return
+	}
+	var body struct {
+		Kind          string   `json:"kind"`
+		Content       string   `json:"content"`
+		AttachmentIDs []string `json:"attachment_ids"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeBodyError(w, err)
+		return
+	}
+	if body.Kind != engine.QueueSteer && body.Kind != engine.QueueFollowUp {
+		writeError(w, http.StatusBadRequest, "kind must be steer or follow_up")
+		return
+	}
+	if len(body.AttachmentIDs) > maxUploadFiles {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("too many attachments (max %d)", maxUploadFiles))
+		return
+	}
+	if strings.TrimSpace(body.Content) == "" && len(body.AttachmentIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "message content is empty")
+		return
+	}
+	// Same ownership rule as a send: the link query silently affects zero rows
+	// for a foreign id, which would drop the attachment without any error.
+	atts := make([]store.AttachmentMeta, 0, len(body.AttachmentIDs))
+	for _, aid := range body.AttachmentIDs {
+		meta, err := s.store.AttachmentMeta(r.Context(), aid)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && meta.ChatID != id) {
+			writeError(w, http.StatusBadRequest, "attachment not found in this chat")
+			return
+		}
+		if err != nil {
+			internalError(w, "check attachment", err)
+			return
+		}
+		atts = append(atts, *meta)
+	}
+	queue, err := s.engine.Enqueue(id, engine.QueueItem{Kind: body.Kind, Content: body.Content, Attachments: atts})
+	if errors.Is(err, engine.ErrNoGeneration) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		internalError(w, "enqueue message", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queue": queue})
+}
+
+// handleDequeue drops one queued message.
+func (s *Server) handleDequeue(w http.ResponseWriter, r *http.Request) {
+	if !s.engine.Dequeue(r.PathValue("id"), r.PathValue("qid")) {
+		writeError(w, http.StatusNotFound, "queued message not found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {

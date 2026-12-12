@@ -1,7 +1,7 @@
 # Slim ffmpeg
 
 Extremely slimmed-down static ffmpeg build (musl, SIMD, explicit component
-allowlist): 2.8 MB, no dynamic loader. Images and audio only —
+allowlist): 2.9 MB, no dynamic loader. Images and audio only —
 no video codecs, no network, no devices, no hardware acceleration, no ffprobe.
 
 ## Supported

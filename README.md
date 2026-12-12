@@ -16,6 +16,7 @@ It is extremely small. Everything is a single static Go binary with the web UI e
 - Hold the mic button in the composer to record a voice note: releasing sends it, sliding left throws it away. Recording needs a secure context, so it works in the mobile app and on `localhost`/HTTPS; a plain-HTTP page on the LAN has no microphone API at all.
 - The model can call tools, plus any MCP server (HTTP-only) you add.
 - The model can hand files back to you as download links, or show images, PDFs, and audio inline in the chat window, together with previews whenever possible.
+- Keep typing while the model works: Enter steers it (your message goes in after the current step), Alt+Enter queues a follow-up for when it is done. On touch, tap send to steer or hold it to pick.
 - Regenerate a reply, or edit an earlier message and take the conversation elsewhere.
 - Each chat remembers its own model, reasoning effort, and tools.
 - Globally editable system prompt.

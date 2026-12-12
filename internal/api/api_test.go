@@ -357,6 +357,85 @@ func TestSendMessageValidationAndConflict(t *testing.T) {
 	}
 }
 
+// A queued message needs a running generation: the queue lives in memory on
+// the engine's hub, so an idle chat answers 409 and the client falls back to a
+// normal send.
+func TestQueueEndpoints(t *testing.T) {
+	ts := newTestServer(t, blockingProvider{}, false)
+	chatID := ts.createChat(t)
+
+	rec := ts.do(t, "POST", "/api/chats/"+chatID+"/queue",
+		map[string]any{"kind": "steer", "content": "hi"}, nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("idle enqueue: %d %s", rec.Code, rec.Body)
+	}
+	rec = ts.do(t, "POST", "/api/chats/nope/queue",
+		map[string]any{"kind": "steer", "content": "hi"}, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("enqueue on a missing chat: %d %s", rec.Code, rec.Body)
+	}
+	rec = ts.do(t, "GET", "/api/chats/"+chatID, nil, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"queue":[]`) {
+		t.Fatalf("idle chat must report an empty queue array: %d %s", rec.Code, rec.Body)
+	}
+
+	// Hold a generation open so the queue accepts items.
+	rec = ts.do(t, "POST", "/api/chats/"+chatID+"/messages", map[string]any{"content": "hi"}, nil)
+	if rec.Code != 200 {
+		t.Fatalf("send: %d %s", rec.Code, rec.Body)
+	}
+
+	rec = ts.do(t, "POST", "/api/chats/"+chatID+"/queue",
+		map[string]any{"kind": "nudge", "content": "hi"}, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad kind: %d %s", rec.Code, rec.Body)
+	}
+	rec = ts.do(t, "POST", "/api/chats/"+chatID+"/queue",
+		map[string]any{"kind": "follow_up", "content": "   "}, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty content: %d %s", rec.Code, rec.Body)
+	}
+
+	rec = ts.do(t, "POST", "/api/chats/"+chatID+"/queue",
+		map[string]any{"kind": "steer", "content": "queued"}, nil)
+	if rec.Code != 200 {
+		t.Fatalf("enqueue: %d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"attachments":[]`) {
+		t.Fatalf("queue item attachments must be an array: %s", rec.Body)
+	}
+	var enqueued struct {
+		Queue []engine.QueueItem `json:"queue"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &enqueued); err != nil {
+		t.Fatal(err)
+	}
+	if len(enqueued.Queue) != 1 || enqueued.Queue[0].Kind != engine.QueueSteer || enqueued.Queue[0].ID == "" {
+		t.Fatalf("enqueue result = %+v", enqueued.Queue)
+	}
+	qid := enqueued.Queue[0].ID
+
+	rec = ts.do(t, "GET", "/api/chats/"+chatID, nil, nil)
+	var loaded struct {
+		Queue []engine.QueueItem `json:"queue"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Queue) != 1 || loaded.Queue[0].ID != qid || loaded.Queue[0].Content != "queued" {
+		t.Fatalf("chat queue = %+v", loaded.Queue)
+	}
+
+	rec = ts.do(t, "DELETE", "/api/chats/"+chatID+"/queue/"+qid, nil, nil)
+	if rec.Code != 204 {
+		t.Fatalf("dequeue: %d %s", rec.Code, rec.Body)
+	}
+	rec = ts.do(t, "DELETE", "/api/chats/"+chatID+"/queue/"+qid, nil, nil)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "queued message not found") {
+		t.Fatalf("second dequeue: %d %s", rec.Code, rec.Body)
+	}
+}
+
 // cancelOnRead cancels the request context the moment the handler reads the
 // body: the client is gone right after the claim, like an app killed on a
 // slow link.

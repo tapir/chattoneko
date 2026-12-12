@@ -6,6 +6,9 @@
   import * as Select from '$lib/components/ui/select';
   import ModelPickerSheet from './ModelPickerSheet.svelte';
   import AttachmentSheet from './AttachmentSheet.svelte';
+  import QueueSheet from './QueueSheet.svelte';
+  import { Badge } from '$lib/components/ui/badge';
+  import { longPress } from '../lib/longpress.js';
   import { isNative } from '../lib/server.js';
   import { viewer } from '../lib/viewer.svelte.js';
   import { capturePhoto, pickPhotos, pickFiles } from '../lib/native-attachments.js';
@@ -110,11 +113,30 @@
     const touchOnly = matchMedia('(pointer: coarse)').matches;
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touchOnly) {
       e.preventDefault();
-      if (canSend) send();
+      if (canSend) send(e.altKey ? 'follow_up' : 'steer');
     }
   }
 
-  async function send() {
+  // While a reply is running a message is queued behind it instead of sent,
+  // which is the only time `kind` means anything.
+  function deliver(content, staged, kind) {
+    return app.generating ? app.enqueue(kind, content, staged) : app.send(content, staged);
+  }
+
+  // Touch has no Alt+Enter: holding the send button offers the two kinds.
+  let queueOpen = $state(false);
+  const sendHold = longPress(() => (queueOpen = true));
+
+  function pickKind(kind) {
+    queueOpen = false;
+    send(kind);
+  }
+
+  function queuedLabel(q) {
+    return q.content.trim() || q.attachments.map((a) => a.filename).join(', ');
+  }
+
+  async function send(kind = 'steer') {
     if (!canSend) return;
     const content = app.draftFor().trim();
     // Snapshot BEFORE clearing: staged File objects survive the Composer
@@ -125,7 +147,7 @@
     app.clearPendingAttachments();
     sending = true;
     try {
-      await app.send(content, staged);
+      await deliver(content, staged, kind);
     } catch {
       // toast already shown by state; restore draft + attachments so the
       // user doesn't lose them. ensureChat() may have remounted this Composer —
@@ -239,9 +261,7 @@
   // Below sm an empty composer is all mic and no send: there is nothing to send,
   // and the button is where the right thumb already is. At sm and up the row has
   // room for both.
-  let showMic = $derived(
-    !sending && (recording || !narrow || (emptyInput && !app.generating)),
-  );
+  let showMic = $derived(!sending && (recording || !narrow || emptyInput));
   let showSend = $derived(!narrow || !showMic);
   let clock = $derived(
     `${Math.floor(elapsed / 60)}:${String(Math.floor(elapsed % 60)).padStart(2, '0')}`,
@@ -365,7 +385,7 @@
     };
     sending = true;
     try {
-      await app.send('', [take]);
+      await deliver('', [take], 'steer');
     } catch {
       // toast already shown by state; stage the take so it is not lost.
       app.addAttachments([file]);
@@ -478,6 +498,32 @@
 
 <div class="shrink-0 px-3 pb-4 pt-2 sm:px-6">
   <div class="mx-auto max-w-4xl">
+    {#if app.queue.length > 0}
+      <ul class="mb-2 flex max-h-40 flex-col gap-1 overflow-y-auto" aria-label="Queued messages">
+        {#each app.queue as q (q.id)}
+          <li class="flex items-center gap-2 rounded-xl border bg-card py-1 pl-2 pr-1 text-xs">
+            <Badge variant="secondary">{q.kind === 'steer' ? 'Steer' : 'Follow Up'}</Badge>
+            {#if q.attachments.length > 0}
+              <Paperclip
+                class="size-3 shrink-0 text-muted-foreground"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+            {/if}
+            <span class="min-w-0 flex-1 truncate">{queuedLabel(q)}</span>
+            <button
+              type="button"
+              class="flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+              title="Remove from queue"
+              aria-label="Remove from queue"
+              onclick={() => app.dequeue(q.id)}
+            >
+              <X class="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
     <div
       bind:this={cardEl}
       class="rounded-2xl border bg-card shadow-sm transition-colors focus-within:border-ring/50"
@@ -601,6 +647,21 @@
           {/if}
         </div>
 
+        <!-- Left of the mic/send pair, so neither of those moves when a reply
+             starts: a send that turned into Stop under the thumb would cancel
+             the reply the message was meant to steer. -->
+        {#if app.generating}
+          <Button
+            variant="outline"
+            size="icon"
+            class="size-9 shrink-0 rounded-full border-destructive/50 text-destructive hover:bg-destructive/10"
+            title="Stop generation"
+            onclick={() => app.stopGeneration()}
+          >
+            <Square class="size-4" strokeWidth={1.75} aria-hidden="true" />
+          </Button>
+        {/if}
+
         {#if showMic}
           {#if micOk}
             <Button
@@ -630,23 +691,14 @@
           {/if}
         {/if}
 
-        {#if app.generating}
-          <Button
-            variant="outline"
-            size="icon"
-            class="size-9 shrink-0 rounded-full border-destructive/50 text-destructive hover:bg-destructive/10"
-            title="Stop generation"
-            onclick={() => app.stopGeneration()}
-          >
-            <Square class="size-4" strokeWidth={1.75} aria-hidden="true" />
-          </Button>
-        {:else if showSend}
+        {#if showSend}
           <Button
             size="icon"
-            class="size-9 shrink-0 rounded-full"
-            title="Send"
-            onclick={send}
+            class="size-9 shrink-0 select-none rounded-full [-webkit-touch-callout:none]"
+            title={app.generating ? 'Steer' : 'Send'}
+            onclick={() => send()}
             disabled={!canSend || recording}
+            {...(app.generating ? sendHold : {})}
           >
             {#if sending}
               <Spinner class="size-4" label="Sending" />
@@ -707,8 +759,12 @@
           />
         </div>
 
-        <span class="hidden text-[11px] text-muted-foreground/60 sm:inline">
-          Enter to send · Shift+Enter for newline
+        <span class="hidden min-w-0 truncate text-[11px] text-muted-foreground/60 sm:block">
+          {#if app.generating}
+            Enter to steer · Alt+Enter to follow up · Shift+Enter for newline
+          {:else}
+            Enter to send · Shift+Enter for newline
+          {/if}
         </span>
       </div>
     </div>
@@ -718,3 +774,4 @@
 <!-- Native-only: camera / photos / files shortcuts (plain web keeps the
      hidden file input above). -->
 <AttachmentSheet bind:open={attachOpen} busy={attachBusy} onAction={handleAttachAction} />
+<QueueSheet bind:open={queueOpen} onPick={pickKind} />

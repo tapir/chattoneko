@@ -307,14 +307,22 @@ console.log('OK streaming parity');
         const i = on.findIndex((l) => l.t === t && l.fn === fn);
         if (i >= 0) on.splice(i, 1);
       },
+      fire(type) {
+        const e = evt(type);
+        for (const l of on.filter((l) => l.t === type && l.o?.capture)) l.fn(e);
+        return e;
+      },
       // Dispatch a click the way the browser would after a long press.
       click() {
-        const e = evt('click');
-        for (const l of on.filter((l) => l.t === 'click' && l.o?.capture)) l.fn(e);
-        return e;
+        return this.fire('click');
       },
     };
   };
+  // The click guard listens on the window: the click lands on whatever is
+  // under the finger when it lifts, which may be the sheet that just opened.
+  const realWindow = globalThis.window;
+  const win = fakeEl();
+  globalThis.window = win;
   const evt = (type, over = {}) => ({
     type,
     defaultPrevented: false,
@@ -332,15 +340,31 @@ console.log('OK streaming parity');
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // A held touch fires exactly once, and the click that follows is swallowed
-  // so the lightbox doesn't open under the sheet.
+  // so neither the lightbox nor a sheet row under the finger takes it.
   let fired = 0;
   const el = fakeEl();
   const h = longPress(() => fired++);
   h.onpointerdown(touch(el, 'pointerdown'));
   await wait(500);
   assert(fired === 1, `held touch fires once (got ${fired})`);
-  const click = el.click();
+  const click = win.click();
   assert(click.defaultPrevented && click.stopped, 'the click after a long press is swallowed');
+  assert(!win.click().defaultPrevented, 'only the one click is swallowed');
+  h.onpointerup(touch(el, 'pointerup'));
+  win.fire('pointerup');
+
+  // A browser that sends no click must not cost the next real tap: the guard
+  // goes shortly after the release, and at once when a new press starts.
+  h.onpointerdown(touch(el, 'pointerdown'));
+  await wait(500);
+  h.onpointerup(touch(el, 'pointerup'));
+  win.fire('pointerup');
+  await wait(350);
+  assert(!win.click().defaultPrevented, 'the click guard expires after the release');
+  h.onpointerdown(touch(el, 'pointerdown'));
+  await wait(500);
+  win.fire('pointerdown');
+  assert(!win.click().defaultPrevented, 'a new press ends the click guard');
   h.onpointerup(touch(el, 'pointerup'));
 
   // Android fires contextmenu at its own threshold: prevented, and never a
@@ -380,6 +404,7 @@ console.log('OK streaming parity');
   h5.oncontextmenu(rc);
   await wait(500);
   assert(fired === 0 && !rc.defaultPrevented, 'mouse press and right-click stay the browser\'s');
+  globalThis.window = realWindow;
   console.log('OK long press');
 }
 

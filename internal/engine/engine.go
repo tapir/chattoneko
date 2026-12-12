@@ -368,23 +368,39 @@ func (e *Engine) StartClaimedGeneration(ctx context.Context, chatID string) (*st
 	// canceling: the user message is already persisted and the generation
 	// itself runs on the server context, so failing the assistant message on a
 	// client disconnect would leave the user message unanswered.
-	persistCtx := context.WithoutCancel(ctx)
+	am, ag, err := e.createActiveGen(context.WithoutCancel(ctx), chatID)
+	if err != nil {
+		e.ReleaseClaim(chatID)
+		return nil, err
+	}
 
+	h.mu.Lock()
+	h.gen = ag
+	h.claimed = false
+	h.publishGen(ag, WireEvent{Type: "generation_started"})
+	h.mu.Unlock()
+
+	e.launchGeneration(ag)
+	return am, nil
+}
+
+// createActiveGen persists the generating assistant message and builds its
+// generation, without touching the hub.
+func (e *Engine) createActiveGen(ctx context.Context, chatID string) (*store.Message, *activeGen, error) {
 	// Stamp the assistant message with the model in effect NOW: the chat
 	// model can be switched mid-conversation and history must stay accurate.
 	model := e.cfg.Get().Models.DefaultChatModel
-	if _, params, err := e.chatParams(persistCtx, chatID); err == nil && params.Model != "" {
+	if _, params, err := e.chatParams(ctx, chatID); err == nil && params.Model != "" {
 		model = params.Model
 	}
-	am, err := e.store.CreateMessage(persistCtx, store.NewMessageParams{
+	am, err := e.store.CreateMessage(ctx, store.NewMessageParams{
 		ChatID: chatID,
 		Role:   store.RoleAssistant,
 		Status: store.StatusGenerating,
 		Model:  model,
 	})
 	if err != nil {
-		e.ReleaseClaim(chatID)
-		return nil, err
+		return nil, nil, err
 	}
 	genCtx, cancel := context.WithCancel(e.serverCtx)
 	ag := &activeGen{
@@ -396,20 +412,17 @@ func (e *Engine) StartClaimedGeneration(ctx context.Context, chatID string) (*st
 		attCache:  map[string]*store.Attachment{},
 		attSent:   map[string]bool{},
 	}
+	return am, ag, nil
+}
 
-	h.mu.Lock()
-	h.gen = ag
-	h.claimed = false
-	h.publishGen(ag, WireEvent{Type: "generation_started"})
-	h.mu.Unlock()
-
+// launchGeneration runs a prepared generation's turn loop asynchronously.
+func (e *Engine) launchGeneration(ag *activeGen) {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		defer close(ag.finished)
 		e.runGeneration(ag)
 	}()
-	return am, nil
 }
 
 // StopGeneration stops the active generation (keeps partial output). False if none.
@@ -421,13 +434,18 @@ func (e *Engine) StopGeneration(chatID string) bool {
 	h.mu.Lock()
 	active := genActive(h)
 	ag := h.gen
+	if active {
+		// Under the hub lock: a finishing generation reads the flag there when
+		// it hands off to a queued batch, so a stop cannot fall between the two
+		// generations and be lost.
+		ag.mu.Lock()
+		ag.stopped = true
+		ag.mu.Unlock()
+	}
 	h.mu.Unlock()
 	if !active {
 		return false
 	}
-	ag.mu.Lock()
-	ag.stopped = true
-	ag.mu.Unlock()
 	ag.cancel()
 	return true
 }
@@ -438,11 +456,11 @@ func (e *Engine) StopGeneration(chatID string) bool {
 // stuck in `generating`) and the call blocks until its turn loop has exited —
 // a write landing after the rewrite would leave a dangling tool message that
 // poisons every later provider request. Dropping the hub reference suppresses
-// its `status`/`done` (the caller replaces that message and broadcasts the
-// truncation); the hub itself survives, so subscribers simply see the next
-// generation. ErrGenerationActive when another handler sits between its claim
-// and its start: nothing to cancel yet, and claiming anyway would install two
-// turn loops for one chat.
+// its `status`/`done` and discards the queued messages (the caller replaces
+// that message and broadcasts the truncation); the hub itself survives, so
+// subscribers simply see the next generation. ErrGenerationActive when another
+// handler sits between its claim and its start: nothing to cancel yet, and
+// claiming anyway would install two turn loops for one chat.
 // ponytail: the wait is bounded only by the provider/tool cancel timeouts —
 // add a deadline here if a tool that ignores ctx ever shows up.
 func (e *Engine) CancelAndClaim(chatID string) error {
@@ -455,7 +473,13 @@ func (e *Engine) CancelAndClaim(chatID string) error {
 	ag := h.gen
 	h.gen = nil
 	h.claimed = true
+	discarded := h.queue
+	h.queue = nil
+	if len(discarded) > 0 {
+		h.publishChat(WireEvent{Type: "queue_updated"})
+	}
 	h.mu.Unlock()
+	e.cleanQueueAttachments(discarded)
 	if ag == nil {
 		return nil
 	}

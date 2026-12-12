@@ -341,6 +341,37 @@ func (q *Queries) GetAttachmentChatID(ctx context.Context, id string) (string, e
 	return chat_id, err
 }
 
+const getAttachmentMeta = `-- name: GetAttachmentMeta :one
+SELECT id, chat_id, filename, kind, mime, size, created_at FROM attachments WHERE id = ?
+`
+
+type GetAttachmentMetaRow struct {
+	ID        string
+	ChatID    string
+	Filename  string
+	Kind      string
+	Mime      string
+	Size      int64
+	CreatedAt int64
+}
+
+// Meta only, no blob: enqueueing a queued message validates ownership and
+// carries the meta on the wire.
+func (q *Queries) GetAttachmentMeta(ctx context.Context, id string) (GetAttachmentMetaRow, error) {
+	row := q.db.QueryRowContext(ctx, getAttachmentMeta, id)
+	var i GetAttachmentMetaRow
+	err := row.Scan(
+		&i.ID,
+		&i.ChatID,
+		&i.Filename,
+		&i.Kind,
+		&i.Mime,
+		&i.Size,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getChat = `-- name: GetChat :one
 SELECT id, title, title_generated, model, params_json, tools_json, pinned, created_at, updated_at FROM chats WHERE id = ?
 `

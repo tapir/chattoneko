@@ -2,9 +2,9 @@
 # Fully static ffmpeg: image decode, JPEG encode, audio decode, MP3 encode.
 set -euo pipefail
 
-ZLIB_VERSION=1.3.2
-LAME_VERSION=3.100
-FFMPEG_VERSION=9.0.2
+ZLIB_VERSION=1.4
+LAME_VERSION=4.1
+FFMPEG_VERSION=9.1
 
 ROOT=$(cd -- "$(dirname -- "$0")" && pwd)
 SRC=$ROOT/src
@@ -53,6 +53,9 @@ if [ ! -f "$DEPS/lib/libmp3lame.a" ]; then
   ( cd "$SRC/lame-$LAME_VERSION"
     CC="$CC" CFLAGS="$SIZE_CFLAGS" LDFLAGS=-no-pie ./configure --prefix="$DEPS" \
       --enable-static --disable-shared --disable-frontend --disable-decoder --disable-analyzer-hooks
+    # -Oz turns the AVX2/AVX-512 routines lame picks at run time into code slower than
+    # its plain C (MP3 encode 2x slower); -O2 on just these files costs no size
+    sed -i '/^CFLAGS = /s/$/ -O2/' libmp3lame/vector/Makefile
     make -j"$JOBS" && make install )
 fi
 

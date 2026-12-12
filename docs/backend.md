@@ -76,7 +76,7 @@ The engine owns every in-flight generation. Key design points:
 
 - **Server-scoped context.** A generation runs on a child of the server context, not the HTTP request context: client disconnects never abort a generation. It ends only via user stop, chat deletion, or server shutdown.
 - **One generation per chat.** Each chat has a `chatHub` holding at most one active generation. Handlers claim the generation slot BEFORE persisting anything user-visible (`ClaimGeneration` → persist → `StartClaimedGeneration`), so a concurrent request loses the claim up front with HTTP 409 instead of leaving an unanswered user message behind. Message edit is the exception: it rewrites history and re-generates, so `CancelAndClaim` stops the running generation and takes the slot in one step instead of rejecting the edit.
-- **Claim/release lifecycle.** `StartClaimedGeneration` creates the assistant message (status `generating`, stamped with the model in effect at creation — the chat model can change mid-conversation) and spawns `runGeneration`. `StopGeneration` marks the generation stopped and cancels it (partial output kept). `CancelAndClaim` does the same stop, waits for the turn loop to exit (so the caller's truncation can't race its writes and strand a dangling tool message), suppresses the stopped generation's `status`/`done` events and claims the slot for the replacement. A plain re-claim can also supersede a generation mid-finalize: once its finalize starts the slot is claimable again, and the replacement installs while the old generation is still persisting — generation events are bound to the generation that produced them, so a superseded generation's terminal events are suppressed there too (they would otherwise go out under the replacement's message id and end it on the client before it streamed; the superseded one still finalizes in the DB normally). `CancelForChatDeletion` aborts without further persistence. `Shutdown` cancels everything and waits (5s cap) for final persistence so the DB close can't kill a write.
+- **Claim/release lifecycle.** `StartClaimedGeneration` creates the assistant message (status `generating`, stamped with the model in effect at creation — the chat model can change mid-conversation) and spawns `runGeneration`. `StopGeneration` marks the generation stopped and cancels it (partial output kept). `CancelAndClaim` does the same stop, waits for the turn loop to exit (so the caller's truncation can't race its writes and strand a dangling tool message), suppresses the stopped generation's `status`/`done` events and claims the slot for the replacement. A finishing generation sets `done`, publishes its `status`/`done` and (for a queued handoff) installs the next generation inside ONE hub lock, so a plain re-claim can only land after the terminal events went out. Generation events are bound to the generation that produced them, which is what keeps a `CancelAndClaim`ed generation's late events from going out under the replacement's message id. `CancelForChatDeletion` aborts without further persistence. `Shutdown` cancels everything and waits (5s cap) for final persistence so the DB close can't kill a write.
 
 ### Turn loop (runGeneration)
 
@@ -91,6 +91,16 @@ Incremental persistence: a flusher goroutine persists accumulated text/reasoning
 **Tool-call history invariant:** readers must never see a terminal assistant message with unanswered tool calls. Every exit path (complete, stopped, failed, deleted-crash) synthesizes `role=tool` results for dangling calls before finalizing.
 
 **Crash recovery:** on startup, `RecoverCrashed` finds messages still marked `generating`, synthesizes tool results ("server restart interrupted generation"), and finalizes them as `failed` with "interrupted (server restart)".
+
+### Queued messages (steer / follow-up)
+
+While a generation runs, `POST /api/chats/{id}/queue` queues messages instead of the 409 a send gets. The queue is per chat, in memory on the hub, and never persisted.
+
+- `steer` goes in at the next turn boundary: the running provider turn and all its tool calls finish, the generation ends `complete`, every queued steer is merged into ONE user message (contents joined by a blank line, all attachments linked) and a new generation starts in the same slot. On the final turn (no tool calls) it goes out when the response ends.
+- `follow_up` goes out only when a generation ends `complete` with no steer queued, merged the same way.
+- A generation that ends `stopped` or `failed`, or is taken over by an edit (`CancelAndClaim`), discards the whole queue and deletes the attachments it carried.
+- The handoff is atomic for clients: the finishing generation's `done` carries `continues: true` and is always followed by the next `generation_started`, which carries the merged user message as `message`. A stop landing during the handoff stops the next generation at its first check.
+- Each generation of a chain is its own assistant message, with its own MCP budget, usage and duration.
 
 ### Effective tools
 
@@ -108,7 +118,7 @@ Every chat hub keeps: a chat-scoped monotonic event `seq`, an `epoch` (hub incar
 
 **One endpoint, both halves.** `GET /api/stream` is the app's ONLY SSE endpoint: it always carries the global half, and `?chat=<id>&after=<seq>` additionally subscribes that chat's replayable half (the handler selects over both channels; a nil channel — no `chat` param, home view — simply never fires). Browsers cap an origin at 6 concurrent HTTP/1.1 connections, so one multiplexed socket per tab leaves the rest for that tab's fetches — a persistent socket per event class would starve them, including the send that starts a generation. **Do not add a second long-lived endpoint per tab.** A `chat` id that does not exist simply yields `idle` on its half rather than a 404 (`GET /api/chats/{id}` is what reports a missing chat; a 404 here would cut the sidebar's lifecycle events and leave the client retry-looping). Because `deliver` fans every chat event out to global subscribers too, the subscribed chat's lifecycle events arrive on BOTH halves with the same `seq` — clients dedupe by seq and drop the second copy.
 
-Wire event vocabulary (`WireEvent`): `generation_started`, `delta`, `reasoning_delta`, `tool_call_started`, `tool_call_delta`, `tool_call_done`, `turn_complete` (the turn's stream ended cleanly — its thinking block is done), `tool_result`, `attachment_created`, `status`, `done` (carries per-turn usage + duration), `idle`, `user_message`, `chat_updated` (rename: title-only; pin/unpin: full `chat`), `settings_updated`, `messages_reset` (history truncated elsewhere — refetch), `generating_snapshot`, `config_changed`, `title` (global). `reasoning_delta` and the `tool_call_*` events carry `turn` (0-based tool-loop iteration; omitted on the wire when 0), which is what groups a turn's thinking with the calls it produced.
+Wire event vocabulary (`WireEvent`): `generation_started`, `delta`, `reasoning_delta`, `tool_call_started`, `tool_call_delta`, `tool_call_done`, `turn_complete` (the turn's stream ended cleanly — its thinking block is done), `tool_result`, `attachment_created`, `status`, `done` (carries per-turn usage + duration, and `continues` when a queued batch follows), `queue_updated` (the chat's full queue after every change; a replayable generation event), `idle`, `user_message`, `chat_updated` (rename: title-only; pin/unpin: full `chat`), `settings_updated`, `messages_reset` (history truncated elsewhere — refetch), `generating_snapshot`, `config_changed`, `title` (global). `reasoning_delta` and the `tool_call_*` events carry `turn` (0-based tool-loop iteration; omitted on the wire when 0), which is what groups a turn's thinking with the calls it produced.
 
 ## Provider (internal/provider)
 
@@ -210,10 +220,12 @@ Route table (`ServeMux` with method patterns):
 | `GET /api/chats` | cursor-paginated chat list (`limit`, `before`, `before_id`) or `?q=` text search; the first page (no cursor) also returns `pinned`, the complete pinned list |
 | `GET /api/stream?chat=<id>&after=<seq>` | the ONE SSE endpoint: all-chats lifecycle + title events, plus chat `<id>`'s replayable half when `chat` is given |
 | `POST /api/chats` | create empty chat ("New Chat"; optional model/params/tools) |
-| `GET /api/chats/{id}` | chat + messages (seq-ordered) + `active` + token totals |
+| `GET /api/chats/{id}` | chat + messages (seq-ordered) + `active` + `queue` + token totals |
 | `PATCH /api/chats/{id}` | rename, per-chat settings, and/or `pinned`; broadcasts `chat_updated` (rename: title; pin: full chat) / `settings_updated` |
 | `DELETE /api/chats/{id}` | cancels an active generation, deletes the chat (cascade) |
 | `POST /api/chats/{id}/messages` | send: claim → persist user message (+ link attachments) → broadcast → start generation (409 if a generation is active) |
+| `POST /api/chats/{id}/queue` | queue `{kind: steer\|follow_up, content, attachment_ids}` behind the running generation; returns the chat's `queue` (409 if no generation is active, so the client falls back to a send) |
+| `DELETE /api/chats/{id}/queue/{qid}` | remove one queued message (404 once it was sent or discarded) |
 | `PATCH /api/chats/{id}/messages/{mid}` | edit a user message (optional attachment keep-list), truncate everything after it, re-generate; stops an active generation for the chat first rather than answering 409; broadcasts `messages_reset` |
 | `POST /api/chats/{id}/regenerate` | delete the last assistant message + everything after it (their attachment links cascade away), re-generate; broadcasts `messages_reset` |
 | `DELETE /api/chats/{id}/generation` | stop the active generation (partial output kept) |

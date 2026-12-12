@@ -110,7 +110,9 @@ func (e *Engine) runGeneration(ag *activeGen) {
 		}
 	}()
 
-	finish := func(status, errText string) {
+	// finish finalizes ag; preTaken is a batch the turn-boundary check already
+	// removed from the queue.
+	finish := func(status, errText string, preTaken ...[]QueueItem) {
 		// Stop the incremental flusher FIRST and wait for any in-flight flush
 		// to land: a stale flush snapshot (up to flushInterval old) committing
 		// AFTER FinalizeMessage would overwrite the final content and lose the
@@ -153,27 +155,146 @@ func (e *Engine) runGeneration(ag *activeGen) {
 			_ = e.store.TouchChat(persistCtx, ag.chatID)
 		}
 
-		// Only now is the generation over: marking it done earlier opens the
-		// claim slot while the synthetic tool results are still being inserted,
-		// and the next generation's ListMessages would feed the provider an
-		// assistant message with unanswered tool calls (a 400 on every retry).
-		ag.mu.Lock()
-		ag.done = true
-		ag.mu.Unlock()
+		var next *handoff
+		var prepareFailed bool
+		prepare := func(batch []QueueItem) *handoff {
+			msg, err := e.store.CreateMessage(persistCtx, store.NewMessageParams{
+				ChatID:  ag.chatID,
+				Role:    store.RoleUser,
+				Status:  store.StatusComplete,
+				Content: mergeQueueContent(batch),
+			})
+			if err != nil {
+				slog.Error("engine: persist queued message", "chat", ag.chatID, "error", err)
+				return nil
+			}
+			// A half-written handoff would leave an unanswered user message
+			// behind, so everything from the user row onwards is undone.
+			fail := func(what string, err error) *handoff {
+				slog.Error("engine: "+what, "chat", ag.chatID, "error", err)
+				if derr := e.store.DeleteMessagesFromSeq(persistCtx, ag.chatID, msg.Seq); derr != nil {
+					slog.Error("engine: undo queued message", "chat", ag.chatID, "error", derr)
+				}
+				return nil
+			}
+			for _, it := range batch {
+				for _, a := range it.Attachments {
+					if err := e.store.LinkAttachmentToMessage(persistCtx, a.ID, msg.ID, ag.chatID); err != nil {
+						return fail("link queued attachment", err)
+					}
+				}
+			}
+			full, err := e.store.GetMessage(persistCtx, msg.ID)
+			if err != nil {
+				return fail("reload queued message", err)
+			}
+			atts, err := e.store.ListAttachmentsByMessage(persistCtx, msg.ID)
+			if err != nil {
+				return fail("reload queued attachments", err)
+			}
+			full.Attachments = atts
+			_, agNext, err := e.createActiveGen(persistCtx, ag.chatID)
+			if err != nil {
+				return fail("create queued generation", err)
+			}
+			return &handoff{user: full, ag: agNext}
+		}
 
-		// Include usage in done so the client can render per-message stats and
-		// the top-bar totals without a refetch. done is replayed, so it can't be
-		// lost.
-		h.mu.Lock()
-		h.publishGen(ag, WireEvent{Type: "status", Status: status, Error: errText})
-		h.publishGen(ag, WireEvent{
-			Type:             "done",
-			PromptTokens:     totalPrompt,
-			CompletionTokens: totalCompletion,
-			ContextTokens:    lastPrompt + lastCompletion,
-			DurationMs:       durationMs,
-		})
-		h.mu.Unlock()
+		if status == store.StatusComplete && !deleted {
+			var batch []QueueItem
+			if len(preTaken) > 0 {
+				batch = preTaken[0]
+			}
+			if batch == nil {
+				h.mu.Lock()
+				ag.mu.Lock()
+				stopped := ag.stopped
+				ag.mu.Unlock()
+				if h.gen == ag && !stopped {
+					batch = h.takeBatch()
+				}
+				h.mu.Unlock()
+			}
+			if len(batch) > 0 {
+				next = prepare(batch)
+				prepareFailed = next == nil
+			}
+		}
+
+		// done, the terminal events and the handoff publish under ONE hub lock:
+		// a claim landing in between would leave done{continues:true} with no
+		// generation behind it, or install two generations for one chat.
+		var current bool
+		var discarded []QueueItem
+		for {
+			h.mu.Lock()
+			ag.mu.Lock()
+			stopped := ag.stopped
+			ag.mu.Unlock()
+			current = h.gen == ag
+			// An item enqueued while the handoff decision above already saw an
+			// empty queue still gets its generation.
+			if current && next == nil && status == store.StatusComplete && !deleted && !stopped &&
+				len(h.queue) > 0 && !prepareFailed {
+				if batch := h.takeBatch(); len(batch) > 0 {
+					h.mu.Unlock()
+					next = prepare(batch)
+					prepareFailed = next == nil
+					continue
+				}
+			}
+			ag.mu.Lock()
+			ag.done = true
+			ag.mu.Unlock()
+			if current && next == nil && len(h.queue) > 0 {
+				discarded = h.queue
+				h.queue = nil
+				h.publishQueue()
+			}
+			h.publishGen(ag, WireEvent{Type: "status", Status: status, Error: errText})
+			// Usage rides done so the client renders per-message stats and the
+			// top-bar totals without a refetch.
+			h.publishGen(ag, WireEvent{
+				Type:             "done",
+				PromptTokens:     totalPrompt,
+				CompletionTokens: totalCompletion,
+				ContextTokens:    lastPrompt + lastCompletion,
+				DurationMs:       durationMs,
+				Continues:        current && next != nil,
+			})
+			if current && next != nil {
+				// A stop that landed during the handoff stops the next generation
+				// at its first cancellation check; it then finalizes itself as
+				// stopped through the normal path.
+				if stopped {
+					next.ag.mu.Lock()
+					next.ag.stopped = true
+					next.ag.mu.Unlock()
+					next.ag.cancel()
+				}
+				h.gen = next.ag
+				h.publishGen(next.ag, WireEvent{Type: "generation_started", Message: next.user})
+			}
+			h.mu.Unlock()
+			break
+		}
+		e.cleanQueueAttachments(discarded)
+
+		if next != nil {
+			if current {
+				e.launchGeneration(next.ag)
+				return
+			}
+			// Superseded while the handoff rows were being written
+			// (CancelAndClaim or chat deletion): nobody will answer them, and
+			// the claim is still blocked on ag.finished, so these are the last
+			// rows written.
+			if err := e.store.DeleteMessagesFromSeq(persistCtx, ag.chatID, next.user.Seq); err != nil {
+				slog.Debug("engine: drop superseded queued messages", "chat", ag.chatID, "error", err)
+			}
+			next.ag.cancel()
+			return
+		}
 
 		// Grace period: keep the replay buffer for late subscribers, then
 		// drop the reference (after this, Subscribe yields "idle"). With no
@@ -402,6 +523,22 @@ func (e *Engine) runGeneration(ag *activeGen) {
 				}
 			} else {
 				overCap = 0
+			}
+			// Steer items go out at the turn boundary, never cutting the running
+			// provider round short. Taking the batch here keeps "end and continue
+			// with this batch" one decision: a delete landing in between could end
+			// the generation with nothing to continue with.
+			if ctx.Err() == nil {
+				h.mu.Lock()
+				var batch []QueueItem
+				if h.gen == ag {
+					batch = h.takeSteer()
+				}
+				h.mu.Unlock()
+				if len(batch) > 0 {
+					finish(store.StatusComplete, "", batch)
+					return
+				}
 			}
 			turn++
 			continue

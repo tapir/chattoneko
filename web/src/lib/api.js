@@ -186,7 +186,7 @@ export const api = {
       normalizeMessage,
     );
     const usage = data?.usage ?? null;
-    return { chat, messages, usage };
+    return { chat, messages, usage, queue: data?.queue ?? [] };
   },
   // Search chats by title. Returns [] for empty query.
   searchChats: async (q) => {
@@ -210,6 +210,15 @@ export const api = {
       content,
       ...(attachmentIds ? { attachment_ids: attachmentIds } : {}),
     }),
+  // Queue a message behind the running reply (kind: "steer" | "follow_up").
+  // 409 when nothing is generating.
+  enqueue: (id, kind, content, attachmentIds) =>
+    request("POST", `/chats/${id}/queue`, {
+      kind,
+      content,
+      attachment_ids: attachmentIds,
+    }),
+  dequeue: (id, qid) => request("DELETE", `/chats/${id}/queue/${qid}`),
   regenerate: (id) => request("POST", `/chats/${id}/regenerate`),
   stopGeneration: (id) => request("DELETE", `/chats/${id}/generation`),
 

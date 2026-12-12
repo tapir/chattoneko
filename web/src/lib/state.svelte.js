@@ -114,6 +114,10 @@ class AppState {
   // subscribe emits) can wipe it, and no id reconciliation is needed — the
   // real rows arrive through the normal paths and this simply goes away.
   outgoing = $state(null);
+  // Messages queued behind the open chat's running reply ({id, kind, content,
+  // attachments}; kind "steer" | "follow_up"). The server owns the queue: this
+  // mirrors GET /chats/{id} and the queue_updated events.
+  queue = $state([]);
   // Chats with an in-flight generation (drives the sidebar breathing title).
   // SvelteSet because add/delete must be reactive: a plain Set in $state is not
   // tracked. Entries for the active chat come from its per-chat SSE stream;
@@ -525,6 +529,7 @@ class AppState {
       }
       case "done": {
         if (!ev.chat_id || ev.chat_id === this.activeChatId) break;
+        if (ev.continues) break; // a queued batch keeps the chat generating
         this.chatGeneratingIds.delete(ev.chat_id);
         this.bumpChatInList(ev.chat_id);
         break;
@@ -623,15 +628,17 @@ class AppState {
     this.activeChatId = id;
     this.chat = null;
     this.messages = [];
+    this.queue = [];
     this.chatUsage = null;
     // Cleared while loading; the chat's persisted toggles replace these below.
     this.chatToolOverrides = {};
     this.chatLoading = true;
     try {
-      const { chat, messages, usage } = await api.getChat(id);
+      const { chat, messages, usage, queue } = await api.getChat(id);
       if (this.activeChatId !== id) return; // navigated away meanwhile
       this.chat = chat;
       this.messages = messages;
+      this.queue = queue;
       this.msgsVersion++;
       this.chatUsage = usage ?? null; // per-chat token totals for the top bar
       this.chatToolOverrides = { ...(chat.tools ?? {}) };
@@ -664,6 +671,7 @@ class AppState {
     this.activeChatId = null;
     this.chat = null;
     this.messages = [];
+    this.queue = [];
     this.chatUsage = null;
     this.chatToolOverrides = {};
     // Drop the closed chat's delta half but stay connected for the sidebar.
@@ -677,8 +685,8 @@ class AppState {
     const id = this.activeChatId;
     if (!id) return;
     // Retry rather than apply a response that raced a local mutation (a
-    // send, an SSE user_message / generation_started / done): its snapshot
-    // predates those rows and would wipe them — including the live
+    // send, an SSE user_message / generation_started / done / queue_updated):
+    // its snapshot predates those rows and would wipe them, including the live
     // assistant placeholder, whose disappearance hides the whole streaming
     // reply until the next refresh. Deltas never mutate `messages`, so a
     // running stream does not loop this.
@@ -693,8 +701,9 @@ class AppState {
       }
       if (this.activeChatId !== id) return; // navigated away meanwhile
       if (version !== this.msgsVersion) continue;
-      const { chat, messages, usage } = data;
+      const { chat, messages, usage, queue } = data;
       this.chat = chat;
+      this.queue = queue;
       // Assign only on a real change. A focus refresh (the WebView fires
       // `focus` when a native picker/camera closes, and on every alt-tab)
       // usually returns the very same conversation; swapping in fresh object
@@ -780,6 +789,7 @@ class AppState {
     this.chats.unshift(chat);
     this.chat = chat;
     this.messages = [];
+    this.queue = [];
     this.activeChatId = chat.id;
     this.generating = false;
     this.attachStream(chat.id);
@@ -814,42 +824,9 @@ class AppState {
     try {
       const { chatId, created } = await this.ensureChat();
       try {
-        let ids = [];
-        if (attachments.length > 0) {
-          const metas = await api.uploadAttachments(
-            chatId,
-            attachments.map((a) => a.file),
-          );
-          ids = metas.map((m) => m.id);
-          // Same order in and out (the server rejects the whole request on
-          // any bad file, never skips one). ponytail: a failed send leaves its
-          // ids here — orphan uuids that never render, not worth a cleanup.
-          // The local copies have no painter left once the upload is accepted,
-          // and a send that throws never reaches here, so the Composer's
-          // restore still gets live object URLs.
-          attachments.forEach((a) => a.previewUrl && URL.revokeObjectURL(a.previewUrl));
-        }
-        const res = await api.sendMessage(chatId, content, ids);
-        const um = res?.user_message ?? res?.message;
-        if (um && !this.messages.some((m) => m.id === um.id)) {
-          this.messages.push(normalizeMessage(um));
-        }
-        const aid = res?.assistant_message_id ?? res?.assistant_id;
-        if (aid) {
-          this.generating = true;
-          // The SSE generation_started (+ first deltas) can arrive BEFORE the
-          // POST resolves; restarting live here would wipe those deltas and
-          // the beginning of the reply would be missing until refresh.
-          if (!(this.live && this.live.messageId === aid)) this.startLive(aid);
-          if (!this.messages.some((m) => m.id === aid)) {
-            this.messages.push(placeholderAssistant(chatId, aid));
-          }
-        } else {
-          this.generating = true;
-        }
-        this.msgsVersion++;
-        this.stream?.kick();
-        this.bumpChatInList(chatId);
+        const ids = await this._upload(chatId, attachments);
+        await this._postMessage(chatId, content, ids);
+        this._revokePreviews(attachments);
       } catch (e) {
         // A chat created by this attempt must not linger messageless (it
         // would sit in the sidebar with nothing in it); the delete also
@@ -865,6 +842,90 @@ class AppState {
       // above in this same tick, so the swap renders in one frame. Failure:
       // the Composer restores the draft and staged files.
       this.outgoing = null;
+    }
+  }
+
+  // Same order in and out (the server rejects the whole request on any bad
+  // file, never skips one). ponytail: a failed send leaves its ids behind:
+  // orphan uuids that never render, not worth a cleanup.
+  async _upload(chatId, attachments) {
+    if (attachments.length === 0) return [];
+    const metas = await api.uploadAttachments(
+      chatId,
+      attachments.map((a) => a.file),
+    );
+    return metas.map((m) => m.id);
+  }
+
+  // Only once the message is accepted: a send that throws hands the staged
+  // entries back to the Composer, which still paints these URLs.
+  _revokePreviews(attachments) {
+    attachments.forEach((a) => a.previewUrl && URL.revokeObjectURL(a.previewUrl));
+  }
+
+  async _postMessage(chatId, content, ids) {
+    const res = await api.sendMessage(chatId, content, ids);
+    if (this.activeChatId !== chatId) return; // navigated away meanwhile
+    const um = res?.user_message ?? res?.message;
+    if (um && !this.messages.some((m) => m.id === um.id)) {
+      this.messages.push(normalizeMessage(um));
+    }
+    const aid = res?.assistant_message_id ?? res?.assistant_id;
+    if (aid) {
+      this.generating = true;
+      // The SSE generation_started (+ first deltas) can arrive BEFORE the
+      // POST resolves; restarting live here would wipe those deltas and
+      // the beginning of the reply would be missing until refresh.
+      if (!(this.live && this.live.messageId === aid)) this.startLive(aid);
+      if (!this.messages.some((m) => m.id === aid)) {
+        this.messages.push(placeholderAssistant(chatId, aid));
+      }
+    } else {
+      this.generating = true;
+    }
+    this.msgsVersion++;
+    this.stream?.kick();
+    this.bumpChatInList(chatId);
+  }
+
+  // Queue a message behind the running reply instead of sending it: a
+  // "steer" goes in at the reply's next turn boundary, a "follow_up" once the
+  // reply has ended. Same staged-attachment contract as send().
+  async enqueue(kind, content, attachments = []) {
+    const chatId = this.activeChatId;
+    if (!chatId) return this.send(content, attachments);
+    try {
+      const ids = await this._upload(chatId, attachments);
+      try {
+        // The row shows up through queue_updated, not this response: the
+        // stream is ordered, and a reply ending right now can discard the
+        // item before the response lands.
+        await api.enqueue(chatId, kind, content, ids);
+      } catch (e) {
+        if (e.status !== 409) throw e;
+        // The reply ended while this was on its way, so there is nothing left
+        // to queue behind: it goes out as an ordinary message.
+        await this._postMessage(chatId, content, ids);
+      }
+      this._revokePreviews(attachments);
+    } catch (e) {
+      this.toast("error", `Failed to send: ${e.message}`);
+      throw e;
+    }
+  }
+
+  async dequeue(itemId) {
+    const chatId = this.activeChatId;
+    if (!chatId) return;
+    this.queue = this.queue.filter((q) => q.id !== itemId);
+    this.msgsVersion++;
+    try {
+      await api.dequeue(chatId, itemId);
+    } catch (e) {
+      // 404: it was sent or discarded first, and the stream already said so.
+      if (e.status === 404) return;
+      this.toast("error", `Failed to remove: ${e.message}`);
+      this.refreshChat();
     }
   }
 
@@ -1130,8 +1191,17 @@ class AppState {
         break;
       }
       case "generation_started": {
+        // A live reply this client never saw end (a reconnect across a queued
+        // handoff): its final state exists only on the server.
+        const missed = !!this.live && this.live.messageId !== ev.message_id;
         this.generating = true;
         if (this.activeChatId) this.chatGeneratingIds.add(this.activeChatId);
+        // A reply started by a queued batch carries the user message it
+        // answers, which has to land above the reply's own row.
+        if (ev.message && !this.messages.some((m) => m.id === ev.message.id)) {
+          this.messages.push(normalizeMessage(ev.message));
+          this.msgsVersion++;
+        }
         if (!(this.live && this.live.messageId === ev.message_id))
           this.startLive(ev.message_id);
         if (
@@ -1143,8 +1213,13 @@ class AppState {
           );
           this.msgsVersion++;
         }
+        if (missed) this.refreshChat();
         break;
       }
+      case "queue_updated":
+        this.queue = ev.queue ?? [];
+        this.msgsVersion++;
+        break;
       case "delta":
         if (this.live && ev.message_id === this.live.messageId)
           this.tw?.push(ev.content ?? "");
@@ -1300,8 +1375,14 @@ class AppState {
           }
         }
         this.destroyLive();
-        this.generating = false;
-        if (this.activeChatId) this.chatGeneratingIds.delete(this.activeChatId);
+        // `continues`: a queued batch is the next reply and its
+        // generation_started is right behind this event, so the chat never
+        // reads as idle in between.
+        if (!ev.continues) {
+          this.generating = false;
+          if (this.activeChatId)
+            this.chatGeneratingIds.delete(this.activeChatId);
+        }
         if (ev.prompt_tokens || ev.completion_tokens || ev.duration_ms) {
           const cur = this.chatUsage ?? {
             prompt_tokens: 0,
@@ -1314,7 +1395,9 @@ class AppState {
           };
         }
         // Sync persisted state (real seq ordering, tool result messages).
-        this.refreshChat();
+        // Not across a handoff: the next reply is already streaming, and the
+        // chain's last done syncs everything.
+        if (!ev.continues) this.refreshChat();
         break;
       }
       case "user_message": {

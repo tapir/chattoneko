@@ -113,7 +113,10 @@ export class AppStream {
             if (ev.seq <= this.lastSeq) return;
             this.lastSeq = ev.seq;
           }
-          if (ev.type === "done" || ev.type === "idle") this.cleanClose = true;
+          // A done that hands off to a queued batch is not the end of the
+          // stream's work: the next reply starts right behind it.
+          if ((ev.type === "done" && !ev.continues) || ev.type === "idle")
+            this.cleanClose = true;
         }
         if (own && !GLOBAL_ONLY.has(ev.type)) this.onChat(ev);
         else this.onGlobal(ev);

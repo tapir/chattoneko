@@ -200,6 +200,11 @@ SELECT * FROM attachments WHERE id = ?;
 -- name: GetAttachmentChatID :one
 SELECT chat_id FROM attachments WHERE id = ?;
 
+-- Meta only, no blob: enqueueing a queued message validates ownership and
+-- carries the meta on the wire.
+-- name: GetAttachmentMeta :one
+SELECT id, chat_id, filename, kind, mime, size, created_at FROM attachments WHERE id = ?;
+
 -- name: ListAttachmentsByMessage :many
 SELECT a.* FROM attachments a
 JOIN message_attachments ma ON ma.attachment_id = a.id

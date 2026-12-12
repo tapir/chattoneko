@@ -703,6 +703,23 @@ func (s *Store) AttachmentChatID(ctx context.Context, id string) (string, error)
 	return chatID, nil
 }
 
+// AttachmentMeta returns an attachment's metadata without reading its blob.
+func (s *Store) AttachmentMeta(ctx context.Context, id string) (*AttachmentMeta, error) {
+	row, err := s.q.GetAttachmentMeta(ctx, id)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return &AttachmentMeta{
+		ID:        row.ID,
+		ChatID:    row.ChatID,
+		Filename:  row.Filename,
+		Kind:      row.Kind,
+		Mime:      row.Mime,
+		Size:      row.Size,
+		CreatedAt: row.CreatedAt,
+	}, nil
+}
+
 // ListAttachmentsByMessage returns attachment metas of a message.
 func (s *Store) ListAttachmentsByMessage(ctx context.Context, messageID string) ([]AttachmentMeta, error) {
 	rows, err := s.q.ListAttachmentsByMessage(ctx, messageID)

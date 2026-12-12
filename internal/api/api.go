@@ -72,6 +72,8 @@ func (s *Server) Handler() http.Handler {
 	gated("PATCH /api/chats/{id}", s.handlePatchChat)
 	gated("DELETE /api/chats/{id}", s.handleDeleteChat)
 	gated("POST /api/chats/{id}/messages", s.handleSendMessage)
+	gated("POST /api/chats/{id}/queue", s.handleEnqueue)
+	gated("DELETE /api/chats/{id}/queue/{qid}", s.handleDequeue)
 	gated("PATCH /api/chats/{id}/messages/{mid}", s.handleEditMessage)
 	gated("POST /api/chats/{id}/regenerate", s.handleRegenerate)
 	gated("DELETE /api/chats/{id}/generation", s.handleStopGeneration)

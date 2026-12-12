@@ -11,7 +11,6 @@ const SLOP_PX = 10; // finger drift tolerated before the press is a scroll
 
 export function longPress(onfire) {
   let timer = null;
-  let el = null;
   let x = 0;
   let y = 0;
   let touch = false; // a touch press is down (what contextmenu checks)
@@ -21,9 +20,7 @@ export function longPress(onfire) {
     if (fired) return;
     fired = true;
     clearTimeout(timer);
-    // The browser still delivers a click after a long press: swallow it, or
-    // the sheet opens the lightbox underneath itself.
-    swallowClick(el);
+    swallowClick();
     onfire();
   }
 
@@ -37,7 +34,6 @@ export function longPress(onfire) {
   return {
     onpointerdown(e) {
       if (e.pointerType === 'mouse' || !e.isPrimary) return;
-      el = e.currentTarget;
       x = e.clientX;
       y = e.clientY;
       touch = true;
@@ -59,13 +55,28 @@ export function longPress(onfire) {
   };
 }
 
-function swallowClick(el) {
-  if (!el) return;
-  const stop = (e) => {
+// The browser may still deliver a click when the finger lifts, and it lands on
+// whatever is under the finger by then: the pressed element (the lightbox
+// would open beneath the sheet), or the sheet itself, which slides in under a
+// press near the bottom edge and would take the release as a pick. Caught on
+// the window, since the target is not known up front.
+const CAPTURE = { capture: true };
+const PRESS_END = ['pointerup', 'pointercancel', 'pointerdown'];
+
+function swallowClick() {
+  const drop = () => window.removeEventListener('click', stop, CAPTURE);
+  function stop(e) {
     e.preventDefault();
     e.stopPropagation();
-  };
-  el.addEventListener('click', stop, { capture: true, once: true });
-  // Some browsers send no click at all — don't eat the next real tap.
-  setTimeout(() => el.removeEventListener('click', stop, { capture: true }), 700);
+    drop();
+  }
+  // Some browsers send no click at all, so the guard only outlives the press
+  // briefly, and a new press ends it at once: the next real tap gets through.
+  function ended(e) {
+    for (const t of PRESS_END) window.removeEventListener(t, ended, CAPTURE);
+    if (e.type === 'pointerdown') drop();
+    else setTimeout(drop, 300);
+  }
+  window.addEventListener('click', stop, CAPTURE);
+  for (const t of PRESS_END) window.addEventListener(t, ended, CAPTURE);
 }

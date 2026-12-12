@@ -11,21 +11,18 @@ import (
 	"chattoneko/internal/store"
 )
 
-// A generation whose slot is re-claimed mid-finalize must not publish its
-// terminal events: once ag.done is set, ClaimGeneration succeeds while the
-// finalizer is still writing, and the replacement generation installs as
-// h.gen before the old one reaches its publishGen — so the old generation's
-// status/done would be stamped with the NEW generation's message id and
-// appended to its replay buffer, ending it on the client before it streamed.
+// A superseded generation's terminal events can never land on the generation
+// that replaced it: ag.done, the status/done publishes and the install of the
+// next generation happen in ONE hub critical section, so a slot claim (which
+// reads done under the same lock) can only succeed after the previous
+// generation's last event is out.
 //
-// The window is widened: stopping the generation while the first of many tool
-// calls runs leaves the rest dangling, and the finalizer writes one synthetic
-// result per dangling call before it publishes — the claim lands inside that
-// write sequence.
-func TestSupersededMidFinalizeSuppressesTerminalEvents(t *testing.T) {
+// The finalize is slow on purpose: stopping the generation while the first of
+// many tool calls runs leaves the rest dangling, and the finalizer writes one
+// synthetic result per dangling call before it publishes.
+func TestTerminalEventsOfSupersededGenerationPrecedeNextGeneration(t *testing.T) {
 	const danglingCalls = 100
 	const attempts = 3
-	hits := 0
 
 	eng, st, _ := testEngine(t, &scriptedProvider{}, &fakeMCP{})
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -66,8 +63,8 @@ func TestSupersededMidFinalizeSuppressesTerminalEvents(t *testing.T) {
 		eng.catalog = &fakeMCP{}
 		eng.prov = &blockingProvider{prefix: "b"}
 
-		// Claim the slot the moment it opens (genActive flips false when the
-		// finalizer starts), then start B on a provider that stays streaming.
+		// Claim the slot as soon as it opens: A's terminal events are already
+		// out by then, whatever else the finalizer was doing.
 		var amB *store.Message
 		deadline := time.Now().Add(5 * time.Second)
 		for amB == nil && time.Now().Before(deadline) {
@@ -80,45 +77,43 @@ func TestSupersededMidFinalizeSuppressesTerminalEvents(t *testing.T) {
 			}
 		}
 		if amB == nil {
-			t.Fatal("slot never became claimable during A's finalize")
+			t.Fatal("slot never became claimable after A's finalize")
 		}
 
-		// B streams one delta and blocks; while it is live, nothing may end
-		// it. Drain events in FIFO order: once B's generation_started has been
-		// read, no done/status may follow for either id — the superseded A's
-		// terminal events are suppressed (a late done ends B on the client
-		// whichever id it carries), and B's own only come after its stop
-		// below. A terminal for A read BEFORE B's start is the no-race ordering
-		// (A published first) and is fine.
+		// Drain events in FIFO order: A's status and done must all be read
+		// before B's generation_started, and none may follow it (a late done
+		// ends B on the client whichever id it carries).
 		sawBStart := false
-		sawTerminalA := false
-		corrupt := ""
+		sawStatusA, sawDoneA := false, false
 		drainUntil := time.Now().Add(300 * time.Millisecond)
-		for time.Now().Before(drainUntil) && corrupt == "" {
+		for time.Now().Before(drainUntil) {
 			select {
 			case ev, ok := <-ch:
 				if !ok {
 					t.Fatal("subscriber channel closed")
 				}
 				if ev.Type == "generation_started" && ev.MessageID == amB.ID {
+					if !sawStatusA || !sawDoneA {
+						t.Fatalf("attempt %d: B started before A's terminal events (status %v, done %v)",
+							attempt, sawStatusA, sawDoneA)
+					}
 					sawBStart = true
 				}
-				if ev.Type == "done" || ev.Type == "status" {
+				if ev.MessageID == amA.ID && (ev.Type == "status" || ev.Type == "done") {
 					if sawBStart {
-						corrupt = ev.Type
-					} else if ev.MessageID == amA.ID {
-						sawTerminalA = true
+						t.Fatalf("attempt %d: A's %s arrived after B's generation_started", attempt, ev.Type)
+					}
+					if ev.Type == "status" {
+						sawStatusA = true
+					} else {
+						sawDoneA = true
 					}
 				}
 			case <-time.After(20 * time.Millisecond):
 			}
 		}
-		if corrupt != "" {
-			t.Fatalf("attempt %d: terminal %s event reached the stream while generation B (message %s) was still live",
-				attempt, corrupt, amB.ID)
-		}
-		if !sawTerminalA {
-			hits++ // B claimed before A published: the supersede path ran
+		if !sawBStart {
+			t.Fatalf("attempt %d: generation B's generation_started never arrived", attempt)
 		}
 
 		eng.StopGeneration(chatID)
@@ -143,8 +138,6 @@ func TestSupersededMidFinalizeSuppressesTerminalEvents(t *testing.T) {
 			m, err := st.GetMessage(context.Background(), amB.ID)
 			return err == nil && m.Status == store.StatusStopped
 		})
-		// Suppression must not skip persistence: A finalized in the store
-		// even though its terminal events were dropped.
 		waitFor(t, "A stopped in store", 5*time.Second, func() bool {
 			m, err := st.GetMessage(context.Background(), amA.ID)
 			return err == nil && m.Status == store.StatusStopped
@@ -162,10 +155,6 @@ func TestSupersededMidFinalizeSuppressesTerminalEvents(t *testing.T) {
 		}
 		unsub()
 	}
-	if hits == 0 {
-		t.Skipf("the slot was never re-claimed mid-finalize in %d attempts", attempts)
-	}
-	t.Logf("supersede window exercised in %d/%d attempts", hits, attempts)
 }
 
 // The wire guard, pinned without timing: publishing on behalf of a
